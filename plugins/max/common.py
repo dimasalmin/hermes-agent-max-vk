@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import ast
 import json
 from dataclasses import dataclass, field
@@ -133,3 +135,15 @@ class AccessPolicy:
             return True
         allowed = self.group_user_allowed_commands if is_group else self.user_allowed_commands
         return cmd in allowed
+
+
+async def finish_cancelled_worker(task: asyncio.Task):
+    """Wait for an already-started file worker even if the caller is cancelled again."""
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return None
+        except Exception:
+            return None

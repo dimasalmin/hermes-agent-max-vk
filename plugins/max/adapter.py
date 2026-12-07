@@ -119,8 +119,18 @@ except ImportError:  # pragma: no cover - used only by standalone unit tests
     )
     SendResult = _FallbackSendResult  # type: ignore[assignment]
 
-from .client import DEFAULT_API_BASE, DEFAULT_MEDIA_MAX_BYTES, MaxApiError, MaxClient
-from .common import AccessPolicy, split_message
+from .client import (
+    DEFAULT_API_BASE,
+    DEFAULT_INBOUND_MEDIA_MAX_BYTES,
+    DEFAULT_MEDIA_MAX_BYTES,
+    MAX_INBOUND_MEDIA_HARD_CAP,
+    MAX_UPLOAD_HARD_CAP,
+    MAX_UPLOAD_LIMITS_BY_TYPE,
+    MaxApiError,
+    MaxClient,
+)
+from .common import AccessPolicy, finish_cancelled_worker, split_message
+from .file_cache import cache_media_file as _cache_media_file
 from .interactive import MaxCallbackStore, build_inline_keyboard
 from .media import (
     OUTBOUND_MEDIA_HOSTS,
@@ -132,13 +142,19 @@ from .media import (
 )
 from .models import MaxCallback, MaxMessage
 from .polling_state import MaxTargetStore, PollingMarkerStore, max_update_event_key
-from .rate_limit import MAX_MESSAGE_LENGTH, MaxRateLimiter, with_backoff
+from .rate_limit import (
+    ATTACHMENT_NOT_READY_MAX_ATTEMPTS,
+    MAX_MESSAGE_LENGTH,
+    MaxRateLimiter,
+    with_backoff,
+)
 from .rate_limit import MAX_ATTACHMENTS_PER_MESSAGE
 from .tls import tls_verify_from_env
 from .webhook import MaxWebhookReceiver, WebhookResult
 from .failover import PollingFailover, WebhookPollingStore
 
 logger = logging.getLogger(__name__)
+MEDIA_NOT_READY_FALLBACK_MESSAGE = "Медиафайл слишком долго обрабатывался сервером MAX, отправляю его файлом."
 UNSUPPORTED_AUDIO_FALLBACK_MESSAGE = (
     "Аудиоформат не поддержан MAX; исходный файл отправлен как документ."
 )
@@ -183,20 +199,52 @@ def _retry_after(exc: BaseException) -> Optional[float]:
         return None
 
 
-def _is_media_send_retryable(exc: BaseException) -> bool:
-    return _is_max_rate_limit(exc) or getattr(exc, "code", None) in {
+def _is_attachment_not_ready_error(exc: BaseException) -> bool:
+    return not getattr(exc, "outcome_uncertain", False) and getattr(exc, "code", None) in {
         "attachment.not.ready",
         "attachment_not_ready",
     }
 
 
+def _resolve_upload_limit(media_type: str, configured_max_bytes: int) -> int:
+    configured = min(max(1, int(configured_max_bytes)), MAX_UPLOAD_HARD_CAP)
+    return configured if media_type == "file" else min(configured, MAX_UPLOAD_LIMITS_BY_TYPE[media_type])
+
+
+def _oversize_native_media(path: str, media_type: str) -> bool:
+    if media_type not in {"audio", "video"}:
+        return False
+    try:
+        return Path(path).stat().st_size > MAX_UPLOAD_LIMITS_BY_TYPE[media_type]
+    except OSError:
+        return False
+
+
+def _parse_upload_max_bytes(extra: Mapping[str, Any]) -> int:
+    try:
+        value = int(
+            extra.get(
+                "upload_max_bytes",
+                _max_env("MAX_UPLOAD_MAX_BYTES", str(MAX_UPLOAD_LIMITS_BY_TYPE["file"])),
+            )
+        )
+    except (TypeError, ValueError):
+        value = MAX_UPLOAD_LIMITS_BY_TYPE["file"]
+    if value <= 0:
+        value = MAX_UPLOAD_LIMITS_BY_TYPE["file"]
+    return min(value, MAX_UPLOAD_HARD_CAP)
+
+
+def _is_media_send_retryable(exc: BaseException) -> bool:
+    return not getattr(exc, "outcome_uncertain", False) and (
+        _is_max_rate_limit(exc) or _is_attachment_not_ready_error(exc)
+    )
+
+
 def _media_retry_after(exc: BaseException) -> Optional[float]:
-    retry_after = _retry_after(exc)
-    if retry_after is not None:
-        return retry_after
-    if getattr(exc, "code", None) in {"attachment.not.ready", "attachment_not_ready"}:
-        return 1.0
-    return None
+    # Honor explicit Retry-After from MAX; return None for attachment.not.ready so
+    # with_backoff uses its progressive ATTACHMENT_NOT_READY_DELAYS schedule (~120s).
+    return _retry_after(exc)
 
 
 def _is_retryable_media_error(exc: BaseException) -> bool:
@@ -204,6 +252,8 @@ def _is_retryable_media_error(exc: BaseException) -> bool:
 
 
 def _is_unsupported_audio_error(exc: MaxApiError) -> bool:
+    if exc.outcome_uncertain:
+        return False
     if exc.status_code == 415:
         return True
     details = f"{exc.code or ''} {exc}".lower().replace("_", " ").replace("-", " ")
@@ -218,8 +268,45 @@ def _is_unsupported_audio_error(exc: MaxApiError) -> bool:
             "unsupported file type",
             "unsupported format",
             "invalid audio format",
+            "audio is too long",
+            "audio duration",
+            "duration limit",
+            "duration exceeded",
+            "max duration",
         )
     )
+
+
+def _split_fallback_batch(
+    batch: Iterable[Mapping[str, Any]],
+    exc: MaxApiError,
+    media_sources: Mapping[str, str],
+) -> tuple[list[Mapping[str, Any]], list[str], bool]:
+    """Split a failed batch into non-fallback items and fallback-to-file source paths.
+
+    MAX forbids mixing ``file`` with images/videos and allows only one ``file``
+    per message, so callers send remaining items together (if any) and each
+    fallback ``file`` as a standalone single-attachment message.
+    """
+    is_not_ready = _is_attachment_not_ready_error(exc)
+    is_unsupported_audio = _is_unsupported_audio_error(exc)
+    if not (is_not_ready or is_unsupported_audio):
+        return [], [], False
+    remaining: list[Mapping[str, Any]] = []
+    fallback_paths: list[str] = []
+    for item in batch:
+        atype = str(item.get("type") or "").strip().lower()
+        token = str((item.get("payload") or {}).get("token") or "")
+        src = media_sources.get(token)
+        eligible = bool(src) and (
+            (atype == "audio" and (is_unsupported_audio or is_not_ready))
+            or (atype == "video" and is_not_ready)
+        )
+        if eligible and src is not None:
+            fallback_paths.append(src)
+        else:
+            remaining.append(item)
+    return remaining, fallback_paths, is_not_ready
 
 
 def _safe_https_url(value: str) -> bool:
@@ -334,25 +421,6 @@ def _append_event_note(existing: Optional[str], note: str) -> str:
     if not existing:
         return note
     return f"{existing}\n\n{note}"
-
-
-def _cache_media_bytes(
-    data: bytes,
-    *,
-    filename: str,
-    mime_type: str,
-    default_kind: str,
-) -> Any:
-    """Delegate media persistence to Hermes without importing it at module load."""
-
-    from gateway.platforms.base import cache_media_bytes
-
-    return cache_media_bytes(
-        data,
-        filename=filename,
-        mime_type=mime_type,
-        default_kind=default_kind,
-    )
 
 
 def _build_message_event(
@@ -664,15 +732,20 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
             self._media_max_bytes = int(
                 self._extra.get(
                     "media_max_bytes",
-                    _max_env("MAX_MEDIA_MAX_BYTES", str(DEFAULT_MEDIA_MAX_BYTES)),
+                    _max_env("MAX_MEDIA_MAX_BYTES", str(DEFAULT_INBOUND_MEDIA_MAX_BYTES)),
                 )
             )
         except (TypeError, ValueError):
-            self._media_max_bytes = DEFAULT_MEDIA_MAX_BYTES
+            self._media_max_bytes = DEFAULT_INBOUND_MEDIA_MAX_BYTES
         if self._media_max_bytes <= 0:
-            self._media_max_bytes = DEFAULT_MEDIA_MAX_BYTES
-        self._media_max_bytes = min(self._media_max_bytes, DEFAULT_MEDIA_MAX_BYTES)
+            self._media_max_bytes = DEFAULT_INBOUND_MEDIA_MAX_BYTES
+        self._media_max_bytes = min(self._media_max_bytes, MAX_INBOUND_MEDIA_HARD_CAP)
+        self._upload_max_bytes = _parse_upload_max_bytes(self._extra)
         self._lock_acquired = False
+
+    def _upload_limit_for(self, media_type: str) -> int:
+        configured = getattr(self, "_upload_max_bytes", MAX_UPLOAD_LIMITS_BY_TYPE["file"])
+        return _resolve_upload_limit(media_type, configured)
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not self._token:
@@ -1193,43 +1266,85 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                     f"[Вложение MAX «{attachment.filename}» не удалось получить для обработки.]",
                 )
                 continue
+            staging: Optional[Path] = None
             try:
-                data, remote_mime = await self._client.download_media(
-                    media_url,
-                    max_bytes=getattr(self, "_media_max_bytes", DEFAULT_MEDIA_MAX_BYTES),
+                staging_dir = _max_home() / "cache" / "max-incoming"
+                await asyncio.to_thread(staging_dir.mkdir, mode=0o700, parents=True, exist_ok=True)
+                staging = staging_dir / (token_urlsafe(18) + ".part")
+                media_max_bytes = getattr(self, "_media_max_bytes", DEFAULT_INBOUND_MEDIA_MAX_BYTES)
+                if attachment.kind == "image":
+                    media_max_bytes = min(media_max_bytes, DEFAULT_MEDIA_MAX_BYTES)
+                _, remote_mime = await self._client.download_media_to_file(
+                    media_url, staging,
+                    max_bytes=media_max_bytes,
                 )
                 if attachment.kind == "image":
-                    validate_image_dimensions(data, filename=attachment.filename)
-                cached = await asyncio.to_thread(
-                    _cache_media_bytes,
-                    data,
-                    filename=attachment.filename,
-                    mime_type=remote_mime or attachment.mime_type,
-                    default_kind=attachment.kind,
-                )
+                    validation_task = asyncio.create_task(asyncio.to_thread(
+                        validate_image_dimensions, staging, filename=attachment.filename))
+                    try:
+                        await asyncio.shield(validation_task)
+                    except asyncio.CancelledError:
+                        await finish_cancelled_worker(validation_task)
+                        raise
+                cache_kwargs: dict[str, Any] = {
+                    "filename": attachment.filename,
+                    "mime_type": remote_mime or attachment.mime_type,
+                    "default_kind": attachment.kind,
+                }
+                try:
+                    sig = inspect.signature(_cache_media_file)
+                    if "max_bytes" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        cache_kwargs["max_bytes"] = media_max_bytes
+                except (TypeError, ValueError):
+                    pass
+                cache_task = asyncio.create_task(asyncio.to_thread(
+                    _cache_media_file,
+                    staging,
+                    **cache_kwargs,
+                ))
+                try:
+                    cache_result = await asyncio.shield(cache_task)
+                except asyncio.CancelledError:
+                    abandoned = await finish_cancelled_worker(cache_task)
+                    if abandoned and abandoned[1] is not None:
+                        try:
+                            abandoned[1].unlink(missing_ok=True)
+                        except OSError:
+                            logger.warning("MAX abandoned media cleanup failed")
+                    raise
+                cached = cache_result[0] if cache_result else None
             except (MaxApiError, OSError, ValueError) as exc:
                 media_errors.append({"kind": attachment.kind, "category": "download_or_format"})
                 logger.warning(
-                    "MAX media download/cache failed kind=%s error=%s",
+                    "MAX media download/cache failed kind=%s error_type=%s",
                     attachment.kind,
-                    exc,
+                    type(exc).__name__,
                 )
                 event.text = _append_event_note(
                     event.text,
                     f"[Вложение MAX «{attachment.filename}» не удалось скачать: проверьте формат и размер.]",
                 )
                 continue
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 media_errors.append({"kind": attachment.kind, "category": "cache"})
-                logger.exception(
-                    "MAX media cache failed kind=%s",
+                logger.warning(
+                    "MAX media cache failed kind=%s error_type=%s",
                     attachment.kind,
+                    type(exc).__name__,
                 )
                 event.text = _append_event_note(
                     event.text,
                     f"[Вложение MAX «{attachment.filename}» не удалось сохранить для Hermes.]",
                 )
                 continue
+            finally:
+                if staging is not None:
+                    try:
+                        staging.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("MAX temporary media cleanup failed")
 
             if cached is None:
                 media_errors.append({"kind": attachment.kind, "category": "unreadable"})
@@ -1334,7 +1449,7 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                     await self._notify_media_delivery_issue(
                         message.chat_id,
                         f"Не удалось получить вложений: {len(errors)}. "
-                        "Проверьте формат и размер (до 50 МБ) и отправьте их повторно. "
+                        "Проверьте формат и размер вложения и отправьте его повторно. "
                         + ("Остальные вложения переданы на обработку." if event.media_urls else "Содержимое этих файлов агенту недоступно."),
                         metadata=event.metadata,
                     )
@@ -2016,6 +2131,7 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
         message_ids: list[str] = []
         errors: list[str] = []
         unsupported_audio_rejected = False
+        attachment_not_ready_exhausted = False
         attachment_type = str(attachment.get("type") or "").strip().lower()
         for index, chunk in enumerate(chunks):
             await self._rate_limiter.acquire(transport_chat_id)
@@ -2029,6 +2145,7 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                     is_rate_limit=_is_media_send_retryable if index == 0 else _is_max_rate_limit,
                     extract_retry_after=_media_retry_after if index == 0 else _retry_after,
                     max_attempts=5,
+                    attachment_not_ready_attempts=ATTACHMENT_NOT_READY_MAX_ATTEMPTS if index == 0 else None,
                 )
             except MaxApiError as exc:
                 errors.append(str(exc))
@@ -2036,6 +2153,7 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                     unsupported_audio_rejected = (
                         attachment_type == "audio" and _is_unsupported_audio_error(exc)
                     )
+                    attachment_not_ready_exhausted = _is_attachment_not_ready_error(exc)
                     # The first request carries the attachment. Do not emit
                     # later caption chunks as though the attachment succeeded.
                     break
@@ -2045,14 +2163,16 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                 message_ids.append(message_id)
 
         if errors and not message_ids:
+            if unsupported_audio_rejected:
+                err_kind = "unsupported_audio_format"
+            elif attachment_not_ready_exhausted:
+                err_kind = "attachment_not_ready"
+            else:
+                err_kind = "media_send"
             return SendResult(
                 success=False,
                 error="; ".join(errors),
-                error_kind=(
-                    "unsupported_audio_format"
-                    if unsupported_audio_rejected
-                    else "media_send"
-                ),
+                error_kind=err_kind,
             )
         result = _send_result_from_ids(message_ids)
         if errors:
@@ -2087,10 +2207,14 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
         )
         if actual_type not in {"image", "video", "audio", "file"}:
             return SendResult(success=False, error="MAX attachment type is not supported")
+        if not force_document and _oversize_native_media(safe_path, actual_type):
+            note = "Размер превышает лимит MAX для этого медиаформата. Отправляю оригинал файлом."
+            caption = f"{caption}\n\n{note}" if caption else note
+            actual_type, force_document = "file", True
         try:
             upload_kwargs: dict[str, Any] = {
                 "media_type": actual_type,
-                "max_bytes": getattr(self, "_media_max_bytes", DEFAULT_MEDIA_MAX_BYTES),
+                "max_bytes": self._upload_limit_for(actual_type),
                 "mime_type": mime_type_for_file(safe_path, actual_type),
             }
             if file_name:
@@ -2115,16 +2239,21 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                 reply_to=reply_to,
                 metadata=metadata,
             )
+            err_kind = getattr(result, "error_kind", None)
             if (
-                actual_type == "audio"
-                and not result.success
-                and getattr(result, "error_kind", None) == "unsupported_audio_format"
-            ):
-                fallback_caption = (
-                    f"{caption}\n\n{UNSUPPORTED_AUDIO_FALLBACK_MESSAGE}"
-                    if caption
-                    else UNSUPPORTED_AUDIO_FALLBACK_MESSAGE
+                not result.success
+                and not force_document
+                and (
+                    (actual_type == "audio" and err_kind in {"unsupported_audio_format", "attachment_not_ready"})
+                    or (actual_type == "video" and err_kind == "attachment_not_ready")
                 )
+            ):
+                note = (
+                    UNSUPPORTED_AUDIO_FALLBACK_MESSAGE
+                    if err_kind == "unsupported_audio_format"
+                    else MEDIA_NOT_READY_FALLBACK_MESSAGE
+                )
+                fallback_caption = f"{caption}\n\n{note}" if caption else note
                 return await self._send_local_attachment(
                     chat_id,
                     safe_path,
@@ -2173,19 +2302,23 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
             return SendResult(success=False, error="MAX image URL is not allowed")
         if self._client is None:
             return SendResult(success=False, error="MAX adapter is not connected")
+        staging: Optional[Path] = None
         try:
-            data, remote_mime = await self._client.download_media(
-                image_url,
-                max_bytes=getattr(self, "_media_max_bytes", DEFAULT_MEDIA_MAX_BYTES),
+            staging_dir = _max_home() / "cache" / "max-incoming"
+            await asyncio.to_thread(staging_dir.mkdir, mode=0o700, parents=True, exist_ok=True)
+            staging = staging_dir / (token_urlsafe(18) + ".part")
+            _, remote_mime = await self._client.download_media_to_file(
+                image_url, staging,
+                max_bytes=min(getattr(self, "_media_max_bytes", DEFAULT_MEDIA_MAX_BYTES), DEFAULT_MEDIA_MAX_BYTES),
                 allowed_hosts=OUTBOUND_MEDIA_HOSTS,
             )
             filename = Path(urlsplit(image_url).path).name or "image.jpg"
             upload = await with_backoff(
-                lambda: self._client.upload_media_bytes(
-                    data,
+                lambda: self._client.upload_media(
+                    staging,
                     filename=filename,
                     media_type="image",
-                    max_bytes=getattr(self, "_media_max_bytes", DEFAULT_MEDIA_MAX_BYTES),
+                    max_bytes=self._upload_limit_for("image"),
                     mime_type=remote_mime if str(remote_mime).startswith("image/") else "image/jpeg",
                 ),
                 is_rate_limit=_is_retryable_media_error,
@@ -2210,6 +2343,13 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                 retryable=bool(getattr(exc, "retryable", False)),
                 retry_after=getattr(exc, "retry_after", None),
             )
+
+        finally:
+            if staging is not None:
+                try:
+                    staging.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("MAX temporary image cleanup failed")
 
     async def send_image(
         self,
@@ -2592,6 +2732,29 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
         if not media_files:
             return SendResult(success=False, error="MAX media attachment list is empty")
         upload_errors: list[str] = []
+        media_sources: dict[str, str] = {}
+        audio_fallback_used = False
+        not_ready_fallback_used = False
+
+        async def _upload_one(path_str: str, attachment_type: str) -> str:
+            upload = await with_backoff(
+                lambda p=path_str, t=attachment_type: self._client.upload_media(
+                    p,
+                    media_type=t,
+                    max_bytes=self._upload_limit_for(t),
+                    mime_type=mime_type_for_file(p, t),
+                ),
+                is_rate_limit=_is_retryable_media_error,
+                extract_retry_after=_media_retry_after,
+                max_attempts=5,
+            )
+            if not isinstance(upload, Mapping):
+                raise MaxApiError("MAX media upload returned an invalid response")
+            tok = str(upload.get("token") or "").strip()
+            if not tok:
+                raise MaxApiError("MAX media upload returned no attachment token")
+            return tok
+
         for item in media_files:
             try:
                 if isinstance(item, (tuple, list)):
@@ -2605,23 +2768,23 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                     is_voice=is_voice,
                     force_document=force_document,
                 )
-                upload = await with_backoff(
-                    lambda: self._client.upload_media(
-                        media_path,
-                        media_type=media_type,
-                        max_bytes=getattr(self, "_media_max_bytes", DEFAULT_MEDIA_MAX_BYTES),
-                        mime_type=mime_type_for_file(media_path, media_type),
-                    ),
-                    is_rate_limit=_is_retryable_media_error,
-                    extract_retry_after=_media_retry_after,
-                    max_attempts=5,
-                )
-                if not isinstance(upload, Mapping):
-                    raise MaxApiError("MAX media upload returned an invalid response")
-                token = str(upload.get("token") or "").strip()
-                if not token:
-                    raise MaxApiError("MAX media upload returned no attachment token")
-                attachments.append({"type": media_type, "payload": {"token": token}})
+                if not force_document and _oversize_native_media(media_path, media_type):
+                    media_type = "file"
+                try:
+                    token = await _upload_one(media_path, media_type)
+                    attachments.append({"type": media_type, "payload": {"token": token}})
+                    if media_type in {"audio", "video"}:
+                        media_sources[token] = media_path
+                except MaxApiError as exc:
+                    if media_type != "audio" or not _is_unsupported_audio_error(exc):
+                        upload_errors.append(str(exc))
+                        continue
+                    try:
+                        token = await _upload_one(media_path, "file")
+                        attachments.append({"type": "file", "payload": {"token": token}})
+                        audio_fallback_used = True
+                    except (MaxApiError, OSError, TypeError, ValueError) as fallback_exc:
+                        upload_errors.append(str(fallback_exc))
             except (MaxApiError, OSError, TypeError, ValueError) as exc:
                 upload_errors.append(str(exc))
 
@@ -2647,24 +2810,81 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
             chunk = chunks[0] if batch_index == 0 else ""
             link = _reply_link(reply_to) if batch_index == 0 else None
 
-            async def _send() -> Mapping[str, Any]:
+            async def _send(b=batch, c=chunk, l=link) -> Mapping[str, Any]:
                 return await self._client.send_message(
                     transport_chat_id,
-                    chunk,
+                    c,
                     target_type=target_type,
-                    link=link,
-                    attachments=batch,
+                    link=l,
+                    attachments=b,
                 )
 
             try:
                 response = await with_backoff(
                     _send,
-                    is_rate_limit=_is_retryable_media_error,
+                    is_rate_limit=_is_media_send_retryable,
                     extract_retry_after=_media_retry_after,
-                    max_attempts=5,
+                    max_attempts=5, attachment_not_ready_attempts=ATTACHMENT_NOT_READY_MAX_ATTEMPTS,
                 )
             except MaxApiError as exc:
-                send_errors.append(str(exc))
+                remaining, fallback_paths, is_not_ready_fail = _split_fallback_batch(
+                    batch, exc, media_sources
+                )
+                if not fallback_paths:
+                    send_errors.append(str(exc))
+                    continue
+                pending_chunk = chunk
+                pending_link = link
+                if remaining:
+                    try:
+                        await self._rate_limiter.acquire(transport_chat_id)
+                        rem_resp = await with_backoff(
+                            lambda b=remaining, c=pending_chunk, l=pending_link: self._client.send_message(
+                                transport_chat_id,
+                                c,
+                                target_type=target_type,
+                                link=l,
+                                attachments=b,
+                            ),
+                            is_rate_limit=_is_media_send_retryable,
+                            extract_retry_after=_media_retry_after,
+                            max_attempts=5, attachment_not_ready_attempts=ATTACHMENT_NOT_READY_MAX_ATTEMPTS,
+                        )
+                        rem_mid = _response_message_id(rem_resp)
+                        if rem_mid:
+                            message_ids.append(rem_mid)
+                        pending_chunk = ""
+                        pending_link = None
+                    except MaxApiError as rem_exc:
+                        send_errors.append(str(rem_exc))
+                for src_path in fallback_paths:
+                    try:
+                        fb_token = await _upload_one(src_path, "file")
+                        doc = {"type": "file", "payload": {"token": fb_token}}
+                        await self._rate_limiter.acquire(transport_chat_id)
+                        fb_resp = await with_backoff(
+                            lambda d=doc, c=pending_chunk, l=pending_link: self._client.send_message(
+                                transport_chat_id,
+                                c,
+                                target_type=target_type,
+                                link=l,
+                                attachments=[d],
+                            ),
+                            is_rate_limit=_is_media_send_retryable,
+                            extract_retry_after=_media_retry_after,
+                            max_attempts=5, attachment_not_ready_attempts=ATTACHMENT_NOT_READY_MAX_ATTEMPTS,
+                        )
+                        fb_mid = _response_message_id(fb_resp)
+                        if fb_mid:
+                            message_ids.append(fb_mid)
+                        pending_chunk = ""
+                        pending_link = None
+                        if is_not_ready_fail:
+                            not_ready_fallback_used = True
+                        else:
+                            audio_fallback_used = True
+                    except (MaxApiError, OSError, TypeError, ValueError) as fb_exc:
+                        send_errors.append(str(fb_exc))
                 continue
             message_id = _response_message_id(response)
             if message_id:
@@ -2674,10 +2894,10 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
             for chunk in chunks[1:]:
                 await self._rate_limiter.acquire(transport_chat_id)
 
-                async def _send_continuation() -> Mapping[str, Any]:
+                async def _send_continuation(c=chunk) -> Mapping[str, Any]:
                     return await self._client.send_message(
                         transport_chat_id,
-                        chunk,
+                        c,
                         target_type=target_type,
                     )
 
@@ -2693,6 +2913,30 @@ class MaxAdapter(BasePlatformAdapter):  # type: ignore[misc]
                 message_id = _response_message_id(response)
                 if message_id:
                     message_ids.append(message_id)
+
+            fallback_notes = []
+            if audio_fallback_used:
+                fallback_notes.append(UNSUPPORTED_AUDIO_FALLBACK_MESSAGE)
+            if not_ready_fallback_used:
+                fallback_notes.append(MEDIA_NOT_READY_FALLBACK_MESSAGE)
+            for note in fallback_notes:
+                await self._rate_limiter.acquire(transport_chat_id)
+                try:
+                    response = await with_backoff(
+                        lambda text=note: self._client.send_message(
+                            transport_chat_id,
+                            text,
+                            target_type=target_type,
+                        ),
+                        is_rate_limit=_is_max_rate_limit,
+                        extract_retry_after=_retry_after,
+                        max_attempts=5,
+                    )
+                    message_id = _response_message_id(response)
+                    if message_id:
+                        message_ids.append(message_id)
+                except MaxApiError as exc:
+                    send_errors.append(str(exc))
 
         if not message_ids:
             if upload_errors or send_errors:
@@ -3205,6 +3449,7 @@ def apply_yaml_config(_yaml_cfg: dict, platform_cfg: dict) -> dict[str, Any]:
         "ca_bundle": "MAX_CA_BUNDLE",
         "callback_ttl_seconds": "MAX_CALLBACK_TTL_SECONDS",
         "media_max_bytes": "MAX_MEDIA_MAX_BYTES",
+        "upload_max_bytes": "MAX_UPLOAD_MAX_BYTES",
         "require_mention": "MAX_REQUIRE_MENTION",
         "allow_from": "MAX_ALLOWED_USERS",
         "group_allow_from": "MAX_GROUP_ALLOWED_USERS",
@@ -3228,6 +3473,7 @@ def apply_yaml_config(_yaml_cfg: dict, platform_cfg: dict) -> dict[str, Any]:
             "ca_bundle",
             "callback_ttl_seconds",
             "media_max_bytes",
+            "upload_max_bytes",
             "require_mention",
         }:
             result[key] = read_env(env_name, value) if env_name else value
@@ -3277,28 +3523,20 @@ async def standalone_send(
                 target_type = target_store.get(str(chat_id)) or target_type
             finally:
                 target_store.close()
-            try:
-                media_max_bytes = int(
-                    extra.get(
-                        "media_max_bytes",
-                        _max_env("MAX_MEDIA_MAX_BYTES", str(DEFAULT_MEDIA_MAX_BYTES)),
-                    )
-                )
-            except (TypeError, ValueError):
-                media_max_bytes = DEFAULT_MEDIA_MAX_BYTES
-            media_max_bytes = min(max(1, media_max_bytes), DEFAULT_MEDIA_MAX_BYTES)
+            upload_max_bytes = _parse_upload_max_bytes(extra)
             attachments: list[Mapping[str, Any]] = []
             raw_media_files = list(media_files or [])
             upload_errors: list[str] = []
-            audio_sources: dict[str, str] = {}
+            media_sources: dict[str, str] = {}
             audio_fallback_used = False
+            not_ready_fallback_used = False
 
             async def upload_attachment(path: str, attachment_type: str) -> Mapping[str, Any]:
                 return await with_backoff(
                     lambda: client.upload_media(
                         path,
                         media_type=attachment_type,
-                        max_bytes=media_max_bytes,
+                        max_bytes=_resolve_upload_limit(attachment_type, upload_max_bytes),
                         mime_type=mime_type_for_file(path, attachment_type),
                     ),
                     is_rate_limit=_is_retryable_media_error,
@@ -3323,14 +3561,16 @@ async def standalone_send(
                 media_type = media_type_for_file(path, force_document=force_document)
                 if is_voice and not force_document:
                     media_type = media_type_for_file(path, is_voice=True)
+                if not force_document and _oversize_native_media(safe_path, media_type):
+                    media_type = "file"
                 try:
                     upload = await upload_attachment(safe_path, media_type)
                     token_value = str(upload.get("token") or "").strip()
                     if not token_value:
                         raise MaxApiError("MAX media upload returned no attachment token")
                     attachments.append({"type": media_type, "payload": {"token": token_value}})
-                    if media_type == "audio":
-                        audio_sources[token_value] = safe_path
+                    if media_type in {"audio", "video"}:
+                        media_sources[token_value] = safe_path
                 except MaxApiError as exc:
                     if media_type != "audio" or not _is_unsupported_audio_error(exc):
                         upload_errors.append(str(exc))
@@ -3367,52 +3607,71 @@ async def standalone_send(
                         request,
                         is_rate_limit=_is_media_send_retryable,
                         extract_retry_after=_media_retry_after,
-                        max_attempts=5,
+                        max_attempts=5, attachment_not_ready_attempts=ATTACHMENT_NOT_READY_MAX_ATTEMPTS,
                     )
                     sent_count += 1
                     message_id = _response_message_id(response)
                     if message_id:
                         message_ids.append(message_id)
                 except MaxApiError as exc:
-                    if (
-                        len(batch) == 1
-                        and str(batch[0].get("type") or "").lower() == "audio"
-                        and _is_unsupported_audio_error(exc)
-                    ):
-                        audio_token = str(
-                            (batch[0].get("payload") or {}).get("token") or ""
-                        )
-                        source_path = audio_sources.get(audio_token)
-                        if source_path:
-                            try:
-                                upload = await upload_attachment(source_path, "file")
-                                token_value = str(upload.get("token") or "").strip()
-                                if not token_value:
-                                    raise MaxApiError(
-                                        "MAX media upload returned no attachment token"
-                                    )
-                                document = {"type": "file", "payload": {"token": token_value}}
-                                response = await with_backoff(
-                                    lambda: client.send_message(
-                                        str(chat_id),
-                                        chunk,
-                                        target_type=target_type,
-                                        attachments=[document],
-                                    ),
-                                    is_rate_limit=_is_media_send_retryable,
-                                    extract_retry_after=_media_retry_after,
-                                    max_attempts=5,
+                    remaining, fallback_paths, is_not_ready_fail = _split_fallback_batch(
+                        batch, exc, media_sources
+                    )
+                    if not fallback_paths:
+                        send_errors.append(str(exc))
+                        continue
+                    pending_chunk = chunk
+                    if remaining:
+                        try:
+                            rem_resp = await with_backoff(
+                                lambda b=remaining, c=pending_chunk: client.send_message(
+                                    str(chat_id),
+                                    c,
+                                    target_type=target_type,
+                                    attachments=b,
+                                ),
+                                is_rate_limit=_is_media_send_retryable,
+                                extract_retry_after=_media_retry_after,
+                                max_attempts=5, attachment_not_ready_attempts=ATTACHMENT_NOT_READY_MAX_ATTEMPTS,
+                            )
+                            sent_count += 1
+                            rem_mid = _response_message_id(rem_resp)
+                            if rem_mid:
+                                message_ids.append(rem_mid)
+                            pending_chunk = ""
+                        except MaxApiError as rem_exc:
+                            send_errors.append(str(rem_exc))
+                    for source_path in fallback_paths:
+                        try:
+                            upload = await upload_attachment(source_path, "file")
+                            token_value = str(upload.get("token") or "").strip()
+                            if not token_value:
+                                raise MaxApiError(
+                                    "MAX media upload returned no attachment token"
                                 )
-                                sent_count += 1
-                                message_id = _response_message_id(response)
-                                if message_id:
-                                    message_ids.append(message_id)
+                            document = {"type": "file", "payload": {"token": token_value}}
+                            response = await with_backoff(
+                                lambda d=document, c=pending_chunk: client.send_message(
+                                    str(chat_id),
+                                    c,
+                                    target_type=target_type,
+                                    attachments=[d],
+                                ),
+                                is_rate_limit=_is_media_send_retryable,
+                                extract_retry_after=_media_retry_after,
+                                max_attempts=5, attachment_not_ready_attempts=ATTACHMENT_NOT_READY_MAX_ATTEMPTS,
+                            )
+                            sent_count += 1
+                            message_id = _response_message_id(response)
+                            if message_id:
+                                message_ids.append(message_id)
+                            pending_chunk = ""
+                            if is_not_ready_fail:
+                                not_ready_fallback_used = True
+                            else:
                                 audio_fallback_used = True
-                                continue
-                            except (MaxApiError, OSError, TypeError, ValueError) as fallback_exc:
-                                send_errors.append(str(fallback_exc))
-                                continue
-                    send_errors.append(str(exc))
+                        except (MaxApiError, OSError, TypeError, ValueError) as fallback_exc:
+                            send_errors.append(str(fallback_exc))
             if sent_count and chunks:
                 for chunk in chunks[1:]:
                     try:
@@ -3430,12 +3689,17 @@ async def standalone_send(
                             message_ids.append(message_id)
                     except MaxApiError as exc:
                         send_errors.append(str(exc))
+            fallback_notes = []
             if audio_fallback_used:
+                fallback_notes.append(UNSUPPORTED_AUDIO_FALLBACK_MESSAGE)
+            if not_ready_fallback_used:
+                fallback_notes.append(MEDIA_NOT_READY_FALLBACK_MESSAGE)
+            for note in fallback_notes:
                 try:
                     response = await with_backoff(
-                        lambda: client.send_message(
+                        lambda text=note: client.send_message(
                             str(chat_id),
-                            UNSUPPORTED_AUDIO_FALLBACK_MESSAGE,
+                            text,
                             target_type=target_type,
                         ),
                         is_rate_limit=_is_max_rate_limit,

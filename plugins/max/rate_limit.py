@@ -30,6 +30,12 @@ RETRY_MAX_ATTEMPTS = 4
 RETRY_BACKOFF_BASE = 1.5
 RETRY_BACKOFF_CAP = 30.0
 
+# MAX processes large audio/video/file uploads asynchronously after /uploads.
+# Progressive schedule totals ~120s across 12 attempts (fast 2s for small media,
+# patient for heavy 10 MB - 2 GB audio/video/file server-side processing).
+ATTACHMENT_NOT_READY_DELAYS = (2.0, 3.0, 5.0, 8.0, 10.0, 12.0, 15.0, 15.0, 15.0, 15.0, 20.0)
+ATTACHMENT_NOT_READY_MAX_ATTEMPTS = len(ATTACHMENT_NOT_READY_DELAYS) + 1
+
 
 T = TypeVar("T")
 
@@ -84,6 +90,7 @@ async def with_backoff(
     is_rate_limit: Callable[[BaseException], bool],
     extract_retry_after: Callable[[BaseException], float | None],
     max_attempts: int = RETRY_MAX_ATTEMPTS,
+    attachment_not_ready_attempts: int | None = None,
 ) -> T:
     """Retry ``fn`` on rate-limit errors with exponential backoff + jitter.
 
@@ -95,13 +102,26 @@ async def with_backoff(
         try:
             return await fn()
         except BaseException as exc:  # noqa: BLE001 — caller's is_rate_limit decides
-            if not is_rate_limit(exc) or attempt >= max_attempts:
+            is_not_ready = getattr(exc, "code", None) in {
+                "attachment.not.ready",
+                "attachment_not_ready",
+            }
+            budget = (attachment_not_ready_attempts or max_attempts) if is_not_ready else max_attempts
+            if not is_rate_limit(exc) or attempt >= budget:
                 raise
             wait = extract_retry_after(exc)
             if wait is None:
-                wait = min(RETRY_BACKOFF_CAP, RETRY_BACKOFF_BASE ** attempt)
+                if is_not_ready:
+                    idx = min(attempt - 1, len(ATTACHMENT_NOT_READY_DELAYS) - 1)
+                    wait = ATTACHMENT_NOT_READY_DELAYS[idx]
+                else:
+                    wait = min(RETRY_BACKOFF_CAP, RETRY_BACKOFF_BASE ** attempt)
             wait += random.uniform(0, 0.5)
             logger.warning(
-                "MAX rate limit on attempt %d/%d; sleeping %.1fs", attempt, max_attempts, wait
+                "MAX %s on attempt %d/%d; sleeping %.1fs",
+                "attachment not ready" if is_not_ready else "rate limit",
+                attempt,
+                max_attempts,
+                wait,
             )
             await asyncio.sleep(wait)

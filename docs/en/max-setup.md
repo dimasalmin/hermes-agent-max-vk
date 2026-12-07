@@ -35,7 +35,8 @@ MAX_GROUP_ALLOWED_USERS=123456789
 MAX_GROUP_ALLOWED_CHATS=123456789
 MAX_ADMIN_USERS=123456789
 # Optional: per-attachment limit; default and hard cap are 50,000,000 bytes.
-MAX_MEDIA_MAX_BYTES=50000000
+MAX_MEDIA_MAX_BYTES=500000000
+MAX_UPLOAD_MAX_BYTES=2000000000
 ```
 
 With no Webhook URL, the adapter uses Long Polling for development and smoke

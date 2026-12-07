@@ -95,5 +95,6 @@ jobs:
           python scripts/max_failover_contract.py --hermes-root "$HERMES_ROOT"
           python scripts/max_failover_contract.py --hermes-root "$HERMES_ROOT" --auto-return
           python scripts/max_busy_contract.py --hermes-root "$HERMES_ROOT"
+          python scripts/max_media_cache_contract.py --hermes-root "$HERMES_ROOT"
         env:
           HERMES_ROOT: ${{ github.workspace }}/.contract/${{ matrix.directory }}

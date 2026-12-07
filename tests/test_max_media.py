@@ -213,7 +213,7 @@ async def test_upload_rejects_file_over_default_limit_before_api_request(tmp_pat
         await client.upload_media(
             path,
             media_type="file",
-            max_bytes=DEFAULT_MEDIA_MAX_BYTES + 100,
+            max_bytes=DEFAULT_MEDIA_MAX_BYTES,
         )
     assert client.requested is False
 
@@ -229,12 +229,13 @@ async def test_exact_media_boundary_is_accepted_without_buffering_file(tmp_path)
             assert hasattr(content, "read") and not isinstance(content, bytes)
             return {"token": "bounded-token"}
 
+    cap = 8 * 1024 * 1024
     path = tmp_path / "boundary.txt"
     with path.open("wb") as stream:
-        stream.truncate(DEFAULT_MEDIA_MAX_BYTES)
+        stream.truncate(cap)
     client = Client("test-token")
     try:
-        assert (await client.upload_media(path, media_type="file"))["token"] == "bounded-token"
+        assert (await client.upload_media(path, media_type="file", max_bytes=cap))["token"] == "bounded-token"
     finally:
         await client.close()
 
@@ -411,12 +412,14 @@ async def test_client_upload_media_uses_current_upload_contract(tmp_path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_adapter_caches_incoming_media_into_hermes_event(monkeypatch) -> None:
+async def test_adapter_caches_incoming_media_into_hermes_event(monkeypatch, tmp_path) -> None:
     class _Client:
-        async def download_media(self, url: str, *, max_bytes: int):
+        async def download_media_to_file(self, url: str, path: Path, *, max_bytes: int):
             assert url == "https://iu.oneme.ru/photo.png"
             assert max_bytes == 1024
-            return _png_bytes(), "image/png"
+            data = _png_bytes()
+            path.write_bytes(data)
+            return len(data), "image/png"
 
     cached = type(
         "Cached",
@@ -431,13 +434,15 @@ async def test_adapter_caches_incoming_media_into_hermes_event(monkeypatch) -> N
 
     def cache_media(*args, **kwargs):
         cache_threads.append(threading.get_ident())
-        return cached
+        return cached, None
 
-    monkeypatch.setattr(max_adapter_module, "_cache_media_bytes", cache_media)
+    monkeypatch.setattr(max_adapter_module, "_cache_media_file", cache_media)
+    monkeypatch.setattr(max_adapter_module, "_max_home", lambda: tmp_path)
 
     adapter = object.__new__(max_adapter_module.MaxAdapter)
     adapter._client = _Client()
     adapter._media_max_bytes = 1024
+    adapter._upload_max_bytes = 1024
     adapter.platform = "max"
     message = MaxMessage(
         message_id="mid-1",
@@ -465,10 +470,82 @@ async def test_adapter_caches_incoming_media_into_hermes_event(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_adapter_rejects_inbound_image_over_dimension_limit(monkeypatch) -> None:
+@pytest.mark.parametrize('phase', ['validation', 'cache'])
+async def test_cancellation_waits_for_file_worker_and_removes_temporary_files(monkeypatch, tmp_path, phase):
+    entered, release = threading.Event(), threading.Event()
+    final_path = tmp_path / 'synthetic-cached-file'
+
+    class Client:
+        async def download_media_to_file(self, _url, path, *, max_bytes):
+            path.write_bytes(_png_bytes())
+            return path.stat().st_size, 'image/png'
+
+    def validate(_path, **_kwargs):
+        if phase == 'validation':
+            entered.set()
+            assert release.wait(timeout=5)
+        return (1, 1)
+
+    def cache(_path, **_kwargs):
+        if phase == 'cache':
+            entered.set()
+            assert release.wait(timeout=5)
+        final_path.write_bytes(b'synthetic')
+        return SimpleNamespace(path=str(final_path), media_type='image/png'), final_path
+
+    monkeypatch.setattr(max_adapter_module, '_max_home', lambda: tmp_path)
+    monkeypatch.setattr(max_adapter_module, 'validate_image_dimensions', validate)
+    monkeypatch.setattr(max_adapter_module, '_cache_media_file', cache)
+    adapter = object.__new__(max_adapter_module.MaxAdapter)
+    adapter._client = Client()
+    adapter._media_max_bytes = 1024
+    adapter.platform = 'max'
+    message = MaxMessage(message_id='synthetic', user_id='user', user_name=None,
+        chat_id='user', chat_type='dialog', chat_title=None, text='', attachments=(
+            {'type': 'image', 'payload': {'url': 'https://iu.oneme.ru/photo.png', 'filename': 'photo.png'}},))
+    task = asyncio.create_task(adapter._populate_message_media(message, _build_message_event(adapter, message)))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done(), 'cleanup must wait until the blocking file operation has finished'
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done(), 'repeated cancellation must not abandon the file operation'
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not final_path.exists()
+    assert not list((tmp_path / 'cache' / 'max-incoming').glob('*.part'))
+
+
+@pytest.mark.asyncio
+async def test_inbound_media_failure_log_does_not_expose_exception_details(monkeypatch, tmp_path, caplog):
+    class Client:
+        async def download_media_to_file(self, _url, _path, *, max_bytes):
+            raise MaxApiError('synthetic-sensitive-url-and-token')
+    monkeypatch.setattr(max_adapter_module, '_max_home', lambda: tmp_path)
+    adapter = object.__new__(max_adapter_module.MaxAdapter)
+    adapter._client = Client()
+    adapter._media_max_bytes = 1024
+    adapter.platform = 'max'
+    message = MaxMessage(message_id='synthetic', user_id='user', user_name=None,
+        chat_id='user', chat_type='dialog', chat_title=None, text='', attachments=(
+            {'type': 'file', 'payload': {'url': 'https://iu.oneme.ru/file.txt', 'filename': 'file.txt'}},))
+    event = _build_message_event(adapter, message)
+    await adapter._populate_message_media(message, event)
+    assert 'synthetic-sensitive-url-and-token' not in caplog.text
+    assert event.metadata['max_media_errors'][0]['category'] == 'download_or_format'
+
+
+@pytest.mark.asyncio
+async def test_adapter_rejects_inbound_image_over_dimension_limit(monkeypatch, tmp_path) -> None:
     class _Client:
-        async def download_media(self, url: str, *, max_bytes: int):
-            return _png_bytes(7681, 1), "image/png"
+        async def download_media_to_file(self, url: str, path: Path, *, max_bytes: int):
+            data = _png_bytes(7681, 1)
+            path.write_bytes(data)
+            return len(data), "image/png"
 
     cached = False
 
@@ -477,7 +554,8 @@ async def test_adapter_rejects_inbound_image_over_dimension_limit(monkeypatch) -
         cached = True
         raise AssertionError("oversized image must not enter Hermes cache")
 
-    monkeypatch.setattr(max_adapter_module, "_cache_media_bytes", cache_media)
+    monkeypatch.setattr(max_adapter_module, "_cache_media_file", cache_media)
+    monkeypatch.setattr(max_adapter_module, "_max_home", lambda: tmp_path)
     adapter = object.__new__(max_adapter_module.MaxAdapter)
     adapter._client = _Client()
     adapter._media_max_bytes = 1024
@@ -664,15 +742,16 @@ async def test_standalone_audio_falls_back_to_document(monkeypatch, tmp_path, re
 
 
 @pytest.mark.asyncio
-async def test_adapter_resolves_inbound_video_token_before_download(monkeypatch) -> None:
+async def test_adapter_resolves_inbound_video_token_before_download(monkeypatch, tmp_path) -> None:
     class _Client:
         async def get_video(self, token: str):
             assert token == "video-token"
             return {"urls": {"mp4": "https://vu.okcdn.ru/video.mp4"}}
 
-        async def download_media(self, url: str, *, max_bytes: int):
+        async def download_media_to_file(self, url: str, path: Path, *, max_bytes: int):
             assert url == "https://vu.okcdn.ru/video.mp4"
-            return b"video-bytes", "video/mp4"
+            path.write_bytes(b"video-bytes")
+            return len(b"video-bytes"), "video/mp4"
 
     cached = type(
         "Cached",
@@ -683,7 +762,8 @@ async def test_adapter_resolves_inbound_video_token_before_download(monkeypatch)
             "context_note": lambda self: "[video saved at: /home/user/.hermes/cache/videos/max.mp4]",
         },
     )()
-    monkeypatch.setattr(max_adapter_module, "_cache_media_bytes", lambda *args, **kwargs: cached)
+    monkeypatch.setattr(max_adapter_module, "_cache_media_file", lambda *args, **kwargs: (cached, None))
+    monkeypatch.setattr(max_adapter_module, "_max_home", lambda: tmp_path)
 
     adapter = object.__new__(max_adapter_module.MaxAdapter)
     adapter._client = _Client()
@@ -726,6 +806,7 @@ async def test_adapter_sends_media_tag_as_token_attachment(monkeypatch) -> None:
     adapter._client = _Client()
     adapter._chat_target_types = {"user-1": "user"}
     adapter._media_max_bytes = 1024
+    adapter._upload_max_bytes = 1024
     adapter._rate_limiter = max_adapter_module.MaxRateLimiter()
     monkeypatch.setattr(
         adapter,
@@ -978,7 +1059,7 @@ async def test_standalone_sender_delivers_media_files(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(max_adapter_module, "MaxClient", _Client)
     config = SimpleNamespace(
         token="secret-token",
-        extra={"target_path": str(tmp_path / "targets.sqlite3"), "media_max_bytes": 1024},
+        extra={"target_path": str(tmp_path / "targets.sqlite3"), "upload_max_bytes": 1024},
     )
     report = tmp_path / "report.pdf"
     report.write_bytes(b"%PDF-test")
@@ -1228,20 +1309,21 @@ async def test_adapter_edit_message_keeps_chat_id_for_rate_limiter() -> None:
 
 
 @pytest.mark.asyncio
-async def test_adapter_remote_image_is_reuploaded_through_max_upload_flow() -> None:
+async def test_adapter_remote_image_is_reuploaded_through_max_upload_flow(monkeypatch, tmp_path) -> None:
     class _Client:
         def __init__(self) -> None:
             self.uploads = []
             self.sent = []
 
-        async def download_media(self, url, *, max_bytes, allowed_hosts):
+        async def download_media_to_file(self, url, path, *, max_bytes, allowed_hosts):
             assert url == "https://fal.media/result.png"
             assert max_bytes == 1024
             assert "fal.media" in allowed_hosts
-            return b"png-bytes", "image/png"
+            path.write_bytes(b"png-bytes")
+            return len(b"png-bytes"), "image/png"
 
-        async def upload_media_bytes(self, data, *, filename, media_type, max_bytes, mime_type):
-            self.uploads.append((data, filename, media_type, max_bytes, mime_type))
+        async def upload_media(self, path, *, filename, media_type, max_bytes, mime_type):
+            self.uploads.append((path.read_bytes(), filename, media_type, max_bytes, mime_type))
             return {"token": "remote-image-token"}
 
         async def send_message(self, target_id, text, **kwargs):
@@ -1249,6 +1331,7 @@ async def test_adapter_remote_image_is_reuploaded_through_max_upload_flow() -> N
             return {"message": {"body": {"mid": "remote-mid"}}}
 
     client = _Client()
+    monkeypatch.setattr(max_adapter_module, "_max_home", lambda: tmp_path)
     adapter = object.__new__(max_adapter_module.MaxAdapter)
     adapter._client = client
     adapter._chat_target_types = {"user-1": "user"}
@@ -1258,7 +1341,7 @@ async def test_adapter_remote_image_is_reuploaded_through_max_upload_flow() -> N
     result = await adapter.send_image("user-1", "https://fal.media/result.png", caption="Готово")
 
     assert result.success is True
-    assert client.uploads == [(b"png-bytes", "result.png", "image", 1024, "image/png")]
+    assert client.uploads == [(b"png-bytes", "result.png", "image", 50_000_000, "image/png")]
     assert client.sent[0][2]["attachments"] == [
         {"type": "image", "payload": {"token": "remote-image-token"}}
     ]

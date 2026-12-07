@@ -1,7 +1,7 @@
 name: max-platform
 label: MAX
 kind: platform
-version: 0.2.7
+version: 0.2.9
 description: >
   Внешний адаптер Hermes Agent для MAX Bot API v2. Поддерживает REST API
   platform-api2.max.ru, HTTPS Webhook для постоянной работы и Long Polling для
@@ -86,7 +86,12 @@ optional_env:
     password: false
     category: messaging
   - name: MAX_MEDIA_MAX_BYTES
-    description: "Максимум одного входящего или исходящего вложения; не более 50000000 байт"
-    prompt: "Размер вложения MAX в байтах, не более 50000000"
+    description: "Максимум одного входящего вложения MAX (потоковая загрузка на диск; по умолчанию и не более 500000000 байт, изображения до 50000000 байт)"
+    prompt: "Размер входящего вложения MAX в байтах, не более 500000000"
+    password: false
+    category: messaging
+  - name: MAX_UPLOAD_MAX_BYTES
+    description: "Лимит исходящих файлов: по умолчанию 2000000000, максимум 4000000000 байт. У изображений, аудио и видео действуют меньшие пределы MAX."
+    prompt: "Максимум исходящего файла MAX в байтах (до 4000000000)"
     password: false
     category: messaging

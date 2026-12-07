@@ -7,7 +7,9 @@ SDK release timing and makes authorization/TLS behavior testable.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import os
 import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
@@ -17,12 +19,42 @@ import httpx
 
 from .media import DEFAULT_MEDIA_HOSTS, is_allowed_media_url
 from .media import validate_image_dimensions
+from .common import finish_cancelled_worker
 
 DEFAULT_API_BASE = "https://platform-api2.max.ru"
 DEFAULT_TIMEOUT = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=15.0)
+DEFAULT_UPLOAD_TIMEOUT = httpx.Timeout(connect=15.0, read=120.0, write=120.0, pool=15.0)
 _SECRET_PATTERN = re.compile(r"^[A-Za-z0-9_-]{5,256}$")
 MAX_UPLOAD_TYPES = frozenset({"image", "video", "audio", "file"})
 DEFAULT_MEDIA_MAX_BYTES = 50_000_000
+DEFAULT_INBOUND_MEDIA_MAX_BYTES = 500_000_000
+MAX_INBOUND_MEDIA_HARD_CAP = 500_000_000
+MAX_UPLOAD_LIMITS_BY_TYPE: dict[str, int] = {
+    "image": DEFAULT_MEDIA_MAX_BYTES,  # 50 MB (7680x7680 px)
+    "audio": 256_000_000,              # 256 MB (official MAX audio cap, <=60 min)
+    "video": 250_000_000,              # 250 MB (official MAX video attachment cap)
+    "file": 2_000_000_000,             # 2 GB default (official MAX file cap is 4 GB)
+}
+MAX_UPLOAD_HARD_CAP = 4_000_000_000
+RESUMABLE_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024
+RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024
+RESUMABLE_CHUNK_RETRIES = 3
+
+
+def _safe_upload_filename(filename: Optional[str]) -> str:
+    raw_name = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    clean = "".join(ch for ch in raw_name if ch.isprintable() and ch not in {'"', "\\"})
+    clean = clean.strip()[:200]
+    return clean if clean and clean not in {".", ".."} else "file"
+
+
+def _content_disposition(filename: Optional[str]) -> str:
+    """Build a safe RFC 5987 Content-Disposition header supporting Unicode filenames."""
+    clean = _safe_upload_filename(filename)
+    ascii_fallback = "".join(ch if 32 <= ord(ch) < 127 and ch not in {'"', "\\", ";"} else "_" for ch in clean)
+    ascii_fallback = ascii_fallback.strip("_") or "file"
+    encoded = quote(clean, safe="")
+    return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
 def _attachment_token(value: Any) -> Optional[str]:
@@ -278,13 +310,61 @@ class MaxClient:
         max_bytes: int = DEFAULT_MEDIA_MAX_BYTES,
         allowed_hosts: tuple[str, ...] = DEFAULT_MEDIA_HOSTS,
     ) -> tuple[bytes, str]:
-        """Download one inbound MAX attachment with bounded size and redirects."""
+        """Download one inbound MAX attachment into memory (strictly capped at 50 MB)."""
+
+        data = bytearray()
+        async def collect(chunk: bytes) -> None:
+            data.extend(chunk)
+        _, content_type = await self._stream_media(
+            url,
+            collect,
+            max_bytes=max_bytes,
+            hard_cap=DEFAULT_MEDIA_MAX_BYTES,
+            allowed_hosts=allowed_hosts,
+        )
+        return bytes(data), content_type
+
+    async def download_media_to_file(
+        self, url: str, destination: str | Path, *,
+        max_bytes: int = DEFAULT_INBOUND_MEDIA_MAX_BYTES,
+        allowed_hosts: tuple[str, ...] = DEFAULT_MEDIA_HOSTS,
+    ) -> tuple[int, str]:
+        """Stream to a new private file (up to 500 MB); incomplete download is always removed."""
+        path = Path(destination)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as output:
+                async def write(chunk: bytes) -> None:
+                    task = asyncio.create_task(asyncio.to_thread(output.write, chunk))
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        await finish_cancelled_worker(task)
+                        raise
+                return await self._stream_media(
+                    url,
+                    write,
+                    max_bytes=max_bytes,
+                    hard_cap=MAX_INBOUND_MEDIA_HARD_CAP,
+                    allowed_hosts=allowed_hosts,
+                )
+        except BaseException:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    async def _stream_media(self, url: str, consume, *, max_bytes: int,
+                            allowed_hosts: tuple[str, ...],
+                            hard_cap: int = DEFAULT_MEDIA_MAX_BYTES) -> tuple[int, str]:
+        """Shared HTTPS, redirect and bounded-body policy for both download paths."""
 
         if not is_allowed_media_url(url, allowed_hosts=allowed_hosts):
             raise MaxApiError("MAX media URL is not allowed")
         if max_bytes <= 0:
             raise ValueError("MAX media max_bytes must be positive")
-        max_bytes = min(int(max_bytes), DEFAULT_MEDIA_MAX_BYTES)
+        max_bytes = min(int(max_bytes), int(hard_cap))
 
         current_url = str(url)
         media_http = self._get_media_http()
@@ -293,7 +373,7 @@ class MaxClient:
                 if not is_allowed_media_url(current_url, allowed_hosts=allowed_hosts):
                     raise MaxApiError("MAX media redirect URL is not allowed")
                 async with media_http.stream(
-                    "GET", current_url, follow_redirects=False
+                    "GET", current_url, timeout=DEFAULT_UPLOAD_TIMEOUT, follow_redirects=False
                 ) as response:
                     if 300 <= response.status_code < 400:
                         location = response.headers.get("Location")
@@ -314,13 +394,14 @@ class MaxClient:
                             raise MaxApiError("MAX media attachment exceeds configured size limit")
                     except ValueError:
                         pass
-                    data = bytearray()
+                    size = 0
                     async for chunk in response.aiter_bytes(64 * 1024):
-                        data.extend(chunk)
-                        if len(data) > max_bytes:
+                        size += len(chunk)
+                        if size > max_bytes:
                             raise MaxApiError("MAX media attachment exceeds configured size limit")
+                        await consume(chunk)
                     content_type = response.headers.get("Content-Type", "")
-                    return bytes(data), content_type.split(";", 1)[0].strip().lower()
+                    return size, content_type.split(";", 1)[0].strip().lower()
             raise MaxApiError("MAX media redirect limit exceeded")
         except httpx.RequestError as exc:
             raise MaxApiError(
@@ -348,6 +429,7 @@ class MaxClient:
                 upload_url,
                 files={"data": (filename, content, content_type)},
                 headers={"Accept": "application/json"},
+                timeout=DEFAULT_UPLOAD_TIMEOUT,
                 follow_redirects=False,
             )
         except httpx.RequestError as exc:
@@ -390,23 +472,156 @@ class MaxClient:
             raise MaxApiError("MAX media upload returned no attachment token")
         return result
 
+    async def _upload_resumable(
+        self,
+        upload_info: Mapping[str, Any],
+        *,
+        path: Path,
+        total_size: int,
+        filename: str,
+        content_type: str,
+        media_type: str,
+        chunk_bytes: Optional[int] = None,
+    ) -> Mapping[str, Any]:
+        """Upload a large file in bounded Content-Range chunks with per-chunk retry."""
+        if not isinstance(upload_info, Mapping):
+            raise MaxApiError("MAX returned an invalid media upload response")
+        upload_url = str(upload_info.get("url") or "").strip()
+        if not upload_url or not is_allowed_media_url(upload_url):
+            raise MaxApiError("MAX returned an invalid media upload URL")
+        if total_size <= 0:
+            raise MaxApiError("MAX media file is empty")
+        effective_chunk_bytes = RESUMABLE_CHUNK_BYTES if chunk_bytes is None else int(chunk_bytes)
+        if effective_chunk_bytes <= 0:
+            raise ValueError("MAX resumable chunk_bytes must be positive")
+        media_http = self._get_media_http()
+        disposition = _content_disposition(filename)
+        final_payload: Mapping[str, Any] = {}
+
+        def _read_chunk(offset: int, length: int) -> bytes:
+            with path.open("rb", buffering=0) as handle:
+                handle.seek(offset)
+                return handle.read(length)
+
+        offset = 0
+        while offset < total_size:
+            to_read = min(effective_chunk_bytes, total_size - offset)
+            chunk = await asyncio.to_thread(_read_chunk, offset, to_read)
+            if len(chunk) != to_read:
+                raise MaxApiError(
+                    "MAX media file truncated during resumable upload",
+                    retryable=False,
+                )
+            end = offset + len(chunk) - 1
+            is_final = end == total_size - 1
+            headers = {
+                "Content-Type": content_type,
+                "Content-Disposition": disposition,
+                "Content-Length": str(len(chunk)),
+                "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                "Accept": "application/json",
+            }
+
+            async def chunk_body():
+                # Avoid keeping the file bytes in retained HTTP request objects.
+                yield chunk
+
+            response = None
+            last_exc: Optional[MaxApiError] = None
+            for attempt in range(1, RESUMABLE_CHUNK_RETRIES + 1):
+                try:
+                    response = await media_http.post(
+                        upload_url,
+                        content=chunk_body(),
+                        headers=headers,
+                        timeout=DEFAULT_UPLOAD_TIMEOUT,
+                        follow_redirects=False,
+                    )
+                except httpx.RequestError as exc:
+                    last_exc = MaxApiError(
+                        f"MAX media upload transport error: {exc.__class__.__name__}",
+                        retryable=True,
+                    )
+                    if attempt < RESUMABLE_CHUNK_RETRIES:
+                        await asyncio.sleep(float(attempt))
+                        continue
+                    raise last_exc from exc
+
+                if response.status_code in (200, 201) and (not is_final or response.status_code == 200):
+                    break
+                try:
+                    err_body = response.json()
+                except ValueError:
+                    err_body = {}
+                error = err_body if isinstance(err_body, Mapping) else {}
+                detail = error.get("message") or response.reason_phrase or "MAX resumable upload error"
+                retryable = response.status_code == 429 or response.status_code >= 500
+                last_exc = MaxApiError(
+                    f"MAX media upload HTTP {response.status_code}: {detail}",
+                    status_code=response.status_code,
+                    code=_error_code(error),
+                    retry_after=_retry_after(response),
+                    retryable=retryable,
+                )
+                if retryable and attempt < RESUMABLE_CHUNK_RETRIES:
+                    wait = _retry_after(response)
+                    await asyncio.sleep(wait if wait is not None else float(attempt))
+                    continue
+                raise last_exc
+
+            assert response is not None
+            # Only capture JSON payload from the final chunk so an intermediate 201
+            # token can never bleed through if the final 200 response is plain text.
+            if is_final:
+                final_payload = {}
+                try:
+                    parsed = response.json()
+                    if isinstance(parsed, Mapping):
+                        final_payload = parsed
+                except ValueError:
+                    pass
+            offset += len(chunk)
+            del chunk, response
+
+        result = dict(final_payload)
+        token = _attachment_token(result) or _attachment_token(upload_info)
+        reported_type = result.get("type") or upload_info.get("type")
+        if reported_type:
+            normalized_type = {"photo": "image", "document": "file"}.get(
+                str(reported_type).strip().lower(), str(reported_type).strip().lower()
+            )
+            requested_type = str(media_type).strip().lower()
+            if normalized_type in MAX_UPLOAD_TYPES and normalized_type != requested_type:
+                raise MaxApiError(
+                    f"MAX upload type mismatch: requested {requested_type}, received {normalized_type}"
+                )
+        if not token:
+            raise MaxApiError("MAX media upload returned no attachment token")
+        result["token"] = token
+        return result
+
     async def upload_media(
         self,
         file_path: str | Path,
         *,
         media_type: str,
-        max_bytes: int = DEFAULT_MEDIA_MAX_BYTES,
+        max_bytes: Optional[int] = None,
         mime_type: Optional[str] = None,
         filename: Optional[str] = None,
     ) -> Mapping[str, Any]:
-        """Upload a local file using the current MAX two-step token flow."""
+        """Upload a local file using MAX multipart (<=8 MiB) or resumable chunked upload (>8 MiB)."""
 
         media_type = str(media_type).strip().lower()
         if media_type not in MAX_UPLOAD_TYPES:
             raise ValueError(f"Unsupported MAX upload type: {media_type}")
-        if max_bytes <= 0:
-            raise ValueError("MAX media max_bytes must be positive")
-        max_bytes = min(int(max_bytes), DEFAULT_MEDIA_MAX_BYTES)
+        type_default = MAX_UPLOAD_LIMITS_BY_TYPE[media_type]
+        hard_cap = MAX_UPLOAD_HARD_CAP if media_type == "file" else type_default
+        if max_bytes is None:
+            effective_max = type_default
+        else:
+            if max_bytes <= 0:
+                raise ValueError("MAX media max_bytes must be positive")
+            effective_max = min(int(max_bytes), hard_cap)
         path = Path(file_path)
         try:
             if not path.is_file():
@@ -414,11 +629,15 @@ class MaxClient:
             size = path.stat().st_size
         except OSError as exc:
             raise MaxApiError(f"MAX media file is not readable: {path.name}") from exc
-        if size > max_bytes:
-            raise MaxApiError("MAX media file exceeds configured size limit")
+        if size <= 0:
+            raise MaxApiError(f"MAX media file is empty: {path.name}")
+        if size > effective_max:
+            raise MaxApiError(
+                f"MAX media file exceeds configured size limit ({size} > {effective_max} bytes)"
+            )
         if media_type == "image":
             try:
-                validate_image_dimensions(path)
+                validate_image_dimensions(path, filename=filename)
             except ValueError as exc:
                 raise MaxApiError(str(exc)) from exc
 
@@ -431,11 +650,21 @@ class MaxClient:
             "audio": "audio/ogg",
             "file": "application/octet-stream",
         }[media_type]
+        safe_name = _safe_upload_filename(filename or path.name)
         try:
+            if media_type in {"file", "audio", "video"} and size > RESUMABLE_UPLOAD_THRESHOLD_BYTES:
+                return await self._upload_resumable(
+                    upload_info,
+                    path=path,
+                    total_size=size,
+                    filename=safe_name,
+                    content_type=content_type,
+                    media_type=media_type,
+                )
             with path.open("rb") as file_obj:
                 return await self._upload_multipart(
                     upload_info,
-                    filename=Path(str(filename or path.name)).name or path.name,
+                    filename=safe_name,
                     content=file_obj,
                     content_type=content_type,
                     media_type=media_type,
@@ -470,10 +699,7 @@ class MaxClient:
                 validate_image_dimensions(data, filename=filename)
             except ValueError as exc:
                 raise MaxApiError(str(exc)) from exc
-        safe_name = Path(str(filename or "attachment")).name or "attachment"
-        safe_name = "".join(
-            char for char in safe_name if ord(char) >= 32 and char != "\x7f"
-        )[:255]
+        safe_name = _safe_upload_filename(filename)
         upload_info = await self._request(
             "POST", "/uploads", params={"type": media_type}
         )
