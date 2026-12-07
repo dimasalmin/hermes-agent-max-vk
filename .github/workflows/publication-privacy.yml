@@ -9,8 +9,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # A pull_request run must audit the submitted commits, not the
+          # temporary merge commit made by GitHub for the CI checkout.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Проверить публикуемые файлы
         run: python3 scripts/publication_privacy.py --ref HEAD
+      - name: Проверить author и committer всей истории публикации
+        run: python3 scripts/publication_commit_metadata.py --ref HEAD
       - name: Проверить секреты в истории
         shell: bash
         run: |
